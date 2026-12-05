@@ -1,0 +1,559 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MPI matrix-vector: review and redesign</title><style>
+:root{--t:#1f1f1e;--s:#5f5e5a;--b:#888780;--bg:#fff;--fg:#1f1f1e;--mut:#5f5e5a;--line:#d3d1c7;--code:#f1efe8;--you:#E1F5EE;--cl:#f7f6f2}
+@media(prefers-color-scheme:dark){:root{--t:#ece9e0;--s:#b4b2a9;--bg:#1f1f1e;--fg:#ece9e0;--mut:#b4b2a9;--line:#444441;--code:#2c2c2a;--you:#04342C;--cl:#262624}}
+body{font:16px/1.65 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--fg);max-width:820px;margin:0 auto;padding:2rem 1.2rem 4rem}
+h1{font-size:26px;font-weight:500;margin:0 0 .3rem}h2{font-size:20px;font-weight:500;margin:2.6rem 0 .6rem;border-top:1px solid var(--line);padding-top:1.4rem}
+.sub{color:var(--mut);margin:0 0 1.5rem}
+.turn{margin:1.6rem 0;padding:1rem 1.2rem;border-radius:12px;border:1px solid var(--line)}
+.you{background:var(--you)}.cl{background:var(--cl)}
+.who{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);margin-bottom:.5rem}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.88em;background:var(--code);padding:1px 5px;border-radius:4px}
+pre{background:var(--code);padding:.9rem 1rem;border-radius:8px;overflow-x:auto;font-size:13px;line-height:1.5}pre code{background:none;padding:0;font-size:inherit}
+table{border-collapse:collapse;width:100%;font-size:15px;margin:1rem 0}th,td{border:1px solid var(--line);padding:.45rem .6rem;text-align:left;vertical-align:top}th{font-weight:500}
+details{margin:.6rem 0}summary{cursor:pointer;color:var(--mut);font-size:14px}
+figure{margin:1.2rem 0}svg{width:100%;height:auto;display:block}
+.t{font-size:13px;fill:var(--t)}.ts{font-size:12px;fill:var(--s)}text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+.arr{stroke:var(--t);stroke-width:1.5;fill:none}.leader{stroke:var(--b);stroke-width:.5;stroke-dasharray:3 3}
+rect{stroke-width:.5}
+.c-teal rect{fill:#E1F5EE;stroke:#0F6E56}.c-teal .t{fill:#085041}
+.c-purple rect{fill:#EEEDFE;stroke:#534AB7}.c-purple .t{fill:#3C3489}
+.c-gray rect{fill:#F1EFE8;stroke:#5F5E5A}.c-gray .t{fill:#444441}
+@media(prefers-color-scheme:dark){.c-teal rect{fill:#085041;stroke:#5DCAA5}.c-teal .t{fill:#9FE1CB}.c-purple rect{fill:#3C3489;stroke:#AFA9EC}.c-purple .t{fill:#CECBF6}.c-gray rect{fill:#444441;stroke:#B4B2A9}.c-gray .t{fill:#D3D1C7}}
+@media print{body{max-width:none}.turn,pre,table,figure{break-inside:avoid}pre{white-space:pre-wrap}}
+
+.k{color:#a3265a;font-weight:500}.ty{color:#0f6e56}.in{color:#185fa5}.fn{color:#534ab7}.cn{color:#993c1d}.nu{color:#854f0b}.st{color:#3b6d11}.cm{color:#888780;font-style:italic}
+@media(prefers-color-scheme:dark){.k{color:#ed93b1}.ty{color:#5dcaa5}.in{color:#85b7eb}.fn{color:#afa9ec}.cn{color:#f0997b}.nu{color:#ef9f27}.st{color:#97c459}.cm{color:#888780}}
+</style></head><body><h1>Reviewing and redesigning an MPI matrix-vector program</h1>
+<p class="sub">Conversation from the pasted Fortran code through the final nonblocking design. None of the code versions below was compiled or run.</p>
+
+<h2>1. Review of the original code</h2>
+<div class="turn you"><div class="who">You</div><p>Is it correct?</p><details open><summary>Pasted code (Fortran, mpi_f08)</summary><pre><code>      <span class="k">program</span> main
+      <span class="k">use</span> <span class="ty">mpi_f08</span>
+      <span class="k">implicit</span> <span class="k">none</span>
+      <span class="ty">integer</span>, <span class="k">parameter</span> :: nrows = <span class="nu">2</span>, ncols = <span class="nu">2</span>
+      <span class="ty">integer</span> :: irow, icol, ierr, rank, <span class="in">size</span>, src, dst
+      <span class="ty">real</span>(<span class="nu">8</span>), <span class="k">dimension</span>(:), <span class="k">allocatable</span> :: row, vec, mvp
+      <span class="ty">real</span>(<span class="nu">8</span>), <span class="k">dimension</span>(:,:), <span class="k">allocatable</span> :: matrix
+      <span class="ty">real</span>(<span class="nu">8</span>) :: l_mvp
+      <span class="ty">type</span>(<span class="ty">mpi_request</span>) :: s_req, r_req, b_req
+      <span class="ty">type</span>(<span class="ty">mpi_status</span>) :: mstatus
+      <span class="ty">logical</span> :: flag
+      <span class="ty">logical</span> :: finished = <span class="k">.false.</span>
+      <span class="cm">! Initialize MPI</span>
+      <span class="k">call</span> <span class="fn">mpi_init</span>(ierr)
+      <span class="k">call</span> <span class="fn">mpi_comm_size</span>(<span class="cn">MPI_COMM_WORLD</span>, <span class="in">size</span>, ierr)
+      <span class="k">call</span> <span class="fn">mpi_comm_rank</span>(<span class="cn">MPI_COMM_WORLD</span>, rank, ierr)
+
+      <span class="k">if</span> (rank == <span class="nu">0</span>) <span class="k">then</span>
+         <span class="cm">! Allocate matrix on rank 0.</span>
+         <span class="k">allocate</span>(matrix(nrows, ncols), stat=ierr)
+         <span class="cm">! Fill matrix values.</span>
+         matrix(:,:) = <span class="nu">0.0D0</span>
+         <span class="k">if</span> (nrows <span class="k">.ne.</span> ncols) <span class="k">then</span>
+            <span class="k">do</span> icol = <span class="nu">1</span>, ncols
+               <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+                  matrix(irow, icol) = <span class="ty">real</span>(irow * icol, <span class="in">kind</span>=<span class="nu">8</span>)
+               <span class="k">end</span> <span class="k">do</span>
+            <span class="k">end</span> <span class="k">do</span>
+         <span class="k">else</span>
+            <span class="cm">! Create an identity matrix.</span>
+            <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+               matrix(irow, irow) = <span class="nu">1.0D0</span>
+            <span class="k">end</span> <span class="k">do</span>
+         <span class="k">end</span> <span class="k">if</span>
+      <span class="k">end</span> <span class="k">if</span>
+
+      <span class="k">allocate</span>(vec(ncols), stat=ierr)
+      <span class="k">allocate</span>(mvp(nrows), stat=ierr)
+      <span class="k">allocate</span>(row(ncols), stat=ierr)
+
+      <span class="cm">! Rank 0 assigns the vector.</span>
+      <span class="k">if</span> (rank <span class="k">.eq.</span> <span class="nu">0</span>) <span class="k">then</span>
+         <span class="k">do</span> icol = <span class="nu">1</span>, ncols
+            vec(icol) = <span class="nu">1.0D0</span>
+         <span class="k">end</span> <span class="k">do</span>
+      <span class="k">end</span> <span class="k">if</span>
+      
+      <span class="cm">! Broadcast the vector to all ranks.</span>
+      <span class="k">call</span> <span class="fn">mpi_bcast</span>(vec, ncols, <span class="cn">MPI_DOUBLE</span>, <span class="nu">0</span>, <span class="cn">MPI_COMM_WORLD</span>)
+      <span class="k">write</span>(*,*) <span class="st">&quot;Rank: &quot;</span>, rank, (vec(icol), icol=<span class="nu">1</span>,ncols)
+
+      <span class="cm">! Rank 0 sends the rows of matrix to other ranks.</span>
+      <span class="k">if</span> (rank <span class="k">.eq.</span> <span class="nu">0</span>) <span class="k">then</span>
+         <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+            dst = <span class="in">mod</span>(irow, <span class="in">size</span>)
+            <span class="k">if</span> (dst <span class="k">.eq.</span> <span class="nu">0</span>) <span class="k">then</span>
+               dst = <span class="in">size</span> - <span class="nu">1</span>
+            <span class="k">end</span> <span class="k">if</span>
+            <span class="cm">! send a row</span>
+            row(:) = matrix(irow,:)
+            <span class="k">call</span> <span class="fn">mpi_isend</span>(row, ncols, <span class="cn">MPI_DOUBLE</span>, dst, &amp; 
+            irow, <span class="cn">MPI_COMM_WORLD</span>, s_req, ierr)
+            <span class="k">call</span> <span class="fn">mpi_irecv</span>(l_mvp, <span class="nu">1</span>, <span class="cn">MPI_DOUBLE</span>, <span class="cn">MPI_ANY_SOURCE</span>, &amp;
+            <span class="cn">MPI_ANY_TAG</span>, <span class="cn">MPI_COMM_WORLD</span>, r_req, ierr)
+            <span class="k">call</span> <span class="fn">mpi_wait</span>(s_req, <span class="cn">MPI_STATUS_IGNORE</span>)
+            <span class="k">write</span>(*,*) <span class="st">&quot;Rank: &quot;</span>, rank, <span class="st">&quot; send row: &quot;</span>, irow, &amp;
+            <span class="st">&quot; -&gt; rank: &quot;</span>, dst
+            <span class="k">call</span> <span class="fn">mpi_wait</span>(r_req, mstatus)
+            <span class="k">write</span>(*,*) <span class="st">&quot;Rank: &quot;</span>, rank, <span class="st">&quot; recv sol: &quot;</span>, mstatus%mpi_tag, &amp;
+            <span class="st">&quot; &lt;- rank: &quot;</span>, mstatus%mpi_source
+            mvp(mstatus%mpi_tag) = l_mvp
+         <span class="k">end</span> <span class="k">do</span>
+         finished = <span class="k">.true.</span>
+         <span class="k">call</span> <span class="fn">mpi_ibcast</span>(finished, <span class="nu">1</span>, <span class="cn">MPI_LOGICAL</span>, <span class="nu">0</span>, &amp;
+         <span class="cn">MPI_COMM_WORLD</span>, b_req, ierr)
+         <span class="k">call</span> <span class="fn">mpi_wait</span>(b_req, <span class="cn">MPI_STATUS_IGNORE</span>, ierr)
+      <span class="k">else</span>
+         <span class="k">if</span> (rank <span class="k">.lt.</span> nrows) <span class="k">then</span> 
+            <span class="k">call</span> <span class="fn">mpi_ibcast</span>(finished, <span class="nu">1</span>, <span class="cn">MPI_LOGICAL</span>, <span class="nu">0</span>, &amp;
+            <span class="cn">MPI_COMM_WORLD</span>, b_req, ierr)
+            <span class="k">do</span> <span class="k">while</span> (finished <span class="k">.eqv.</span> <span class="k">.false.</span>) 
+               <span class="cm">! recv a row</span>
+               <span class="k">call</span> <span class="fn">mpi_test</span>(b_req, flag, <span class="cn">MPI_STATUS_IGNORE</span>, ierr)
+               <span class="k">if</span> (flag <span class="k">.eqv.</span> <span class="k">.true.</span>) <span class="k">then</span>
+                  <span class="k">write</span>(*,*) <span class="st">&quot;Rank: &quot;</span>, rank, <span class="st">&quot; Finished&quot;</span>
+                  <span class="k">exit</span>
+               <span class="k">end</span> <span class="k">if</span>
+               <span class="cm">! Continue the computation.</span>
+               <span class="k">call</span> <span class="fn">mpi_irecv</span>(row, ncols, <span class="cn">MPI_DOUBLE</span>, <span class="nu">0</span>, &amp;
+               <span class="cn">MPI_ANY_TAG</span>, <span class="cn">MPI_COMM_WORLD</span>, r_req, ierr)
+               <span class="k">call</span> <span class="fn">mpi_wait</span>(r_req, mstatus)
+               <span class="k">write</span>(*,*) <span class="st">&quot;Rank: &quot;</span>, rank, <span class="st">&quot; recv row: &quot;</span>, &amp;
+               mstatus%mpi_tag, <span class="st">&quot; &lt;- rank: &quot;</span>, mstatus%mpi_source
+               <span class="cm">! Calculate the product of row and vec.</span>
+               l_mvp = <span class="nu">0.0D0</span>
+               <span class="k">do</span> icol = <span class="nu">1</span>, ncols
+                  l_mvp = l_mvp + vec(icol) * row(icol)
+               <span class="k">end</span> <span class="k">do</span>
+               <span class="k">call</span> <span class="fn">mpi_isend</span>(l_mvp, <span class="nu">1</span>, <span class="cn">MPI_DOUBLE</span>, <span class="nu">0</span>, &amp;
+               mstatus%mpi_tag, <span class="cn">MPI_COMM_WORLD</span>, s_req, ierr)
+               <span class="k">write</span>(*,*) <span class="st">&quot;Rank: &quot;</span>, rank, <span class="st">&quot; send sol: &quot;</span>, &amp;
+               mstatus%mpi_tag, <span class="st">&quot; -&gt; rank: &quot;</span>, <span class="nu">0</span>
+               <span class="k">call</span> <span class="fn">mpi_wait</span>(s_req, <span class="cn">MPI_STATUS_IGNORE</span>)
+            <span class="k">end</span> <span class="k">do</span>
+            <span class="k">call</span> <span class="fn">mpi_wait</span>(b_req, <span class="cn">MPI_STATUS_IGNORE</span>, ierr)
+         <span class="k">end</span> <span class="k">if</span>
+      <span class="k">end</span> <span class="k">if</span>
+      <span class="cm">! Rank zero prints the product.</span>
+      <span class="k">if</span> (rank <span class="k">.eq.</span> <span class="nu">0</span>) <span class="k">then</span>
+         <span class="k">write</span>(*,*) <span class="st">&quot;Rank: &quot;</span>, rank, (mvp(irow), irow=<span class="nu">1</span>,nrows)
+      <span class="k">end</span> <span class="k">if</span>
+
+      <span class="k">call</span> <span class="fn">mpi_finalize</span>(ierr)
+      <span class="k">end</span> <span class="k">program</span> main</code></pre></details></div>
+<div class="turn cl"><div class="who">Claude</div><p>No. It is a manager/worker matrix-vector product, but it has bugs that deadlock or break it for most process counts. I haven't run it, so this comes from reading the code.</p>
+<h3>Bugs, most serious first</h3>
+<ol>
+<li><b>Workers can hang waiting for a row that never comes.</b> After a worker sends its result, it goes back to <code>mpi_test(b_req, ...)</code>. Rank 0 has usually not reached <code>mpi_ibcast</code> yet, so <code>flag</code> is false. The worker then posts <code>mpi_irecv</code> for another row and blocks in <code>mpi_wait(r_req, ...)</code>. No row will ever arrive, so it never tests <code>b_req</code> again. This is a race, but it deadlocks in the common case. Use an explicit stop message instead of <code>mpi_ibcast</code>, or <code>mpi_waitany</code> on both requests.</li>
+<li><b><code>if (rank .lt. nrows)</code> excludes workers that were sent rows.</b> Rows go to ranks 1..<code>nrows</code> when there are enough ranks. With <code>nrows = 2</code> and 3 or more processes, rank 2 gets a row but never receives it, so rank 0 waits forever for its result. It should be <code>rank .le. nrows</code>, and only for <code>rank &gt; 0</code>.</li>
+<li><b><code>mpi_ibcast</code> is not called by every rank.</b> A collective on <code>MPI_COMM_WORLD</code> must be called by all ranks. Ranks that skip the <code>if</code> (rank ≥ <code>nrows</code>) never call it, which is erroneous.</li>
+<li><b>It fails with one process.</b> <code>dst = mod(irow,1) = 0</code>, so <code>dst</code> becomes <code>size - 1 = 0</code> and rank 0 sends the row to itself. The row (2 doubles) can match the <code>MPI_ANY_SOURCE</code> receive that expects 1 double, which causes truncation. No worker code runs either. Require at least 2 ranks.</li>
+<li><b><code>MPI_DOUBLE</code> is a C datatype.</b> In Fortran use <code>MPI_DOUBLE_PRECISION</code> (or <code>MPI_REAL8</code>).</li>
+<li><b><code>finished</code> is read while an <code>mpi_ibcast</code> into it is still pending.</b> That is not allowed, and the compiler may hoist the read out of the loop unless the variable is declared <code>asynchronous</code>. The <code>flag</code> from <code>mpi_test</code> already tells you when it is done.</li>
+</ol>
+<h3>Smaller issues</h3>
+<ul><li><b>No parallelism.</b> Rank 0 posts one send and one receive, then waits for the result before sending the next row, so only one worker is busy at a time.</li>
+<li><b>Shadowed intrinsic.</b> The variable <code>size</code> hides the intrinsic <code>size</code>.</li>
+<li><b>Leaked memory.</b> Nothing is deallocated.</li>
+<li><b>File extension.</b> The source is free-form, so it must be <code>.f90</code>, not <code>.f</code>.</li></ul>
+<h3>A corrected version</h3>
+<p>It sends all rows at once with <code>mpi_isend</code>, collects results with <code>ANY_SOURCE</code> and the row index as the tag, then sends a stop message (tag 0) to each active worker. It needs at least 2 ranks.</p><pre><code><span class="k">program</span> main
+   <span class="k">use</span> <span class="ty">mpi_f08</span>
+   <span class="k">implicit</span> <span class="k">none</span>
+   <span class="ty">integer</span>, <span class="k">parameter</span> :: nrows = <span class="nu">2</span>, ncols = <span class="nu">2</span>, TAG_STOP = <span class="nu">0</span>
+   <span class="ty">integer</span> :: irow, icol, i, rank, nprocs, dst, nworkers
+   <span class="ty">real</span>(<span class="nu">8</span>), <span class="k">allocatable</span> :: rowbuf(:,:), row(:), vec(:), mvp(:)
+   <span class="ty">real</span>(<span class="nu">8</span>) :: l_mvp
+   <span class="ty">type</span>(<span class="ty">mpi_request</span>), <span class="k">allocatable</span> :: s_reqs(:)
+   <span class="ty">type</span>(<span class="ty">mpi_status</span>) :: mstatus
+
+   <span class="k">call</span> <span class="fn">mpi_init</span>()
+   <span class="k">call</span> <span class="fn">mpi_comm_size</span>(<span class="cn">MPI_COMM_WORLD</span>, nprocs)
+   <span class="k">call</span> <span class="fn">mpi_comm_rank</span>(<span class="cn">MPI_COMM_WORLD</span>, rank)
+   <span class="k">if</span> (nprocs &lt; <span class="nu">2</span>) <span class="k">call</span> <span class="fn">mpi_abort</span>(<span class="cn">MPI_COMM_WORLD</span>, <span class="nu">1</span>)
+   nworkers = <span class="in">min</span>(nrows, nprocs - <span class="nu">1</span>)
+
+   <span class="k">allocate</span>(vec(ncols), row(ncols), mvp(nrows), rowbuf(ncols, nrows))
+   <span class="k">if</span> (rank == <span class="nu">0</span>) <span class="k">then</span>
+      rowbuf = <span class="nu">0.0d0</span>
+      <span class="k">do</span> irow = <span class="nu">1</span>, nrows            <span class="cm">! identity matrix, rows stored as columns</span>
+         rowbuf(irow, irow) = <span class="nu">1.0d0</span>
+      <span class="k">end</span> <span class="k">do</span>
+      vec = <span class="nu">1.0d0</span>
+   <span class="k">end</span> <span class="k">if</span>
+   <span class="k">call</span> <span class="fn">mpi_bcast</span>(vec, ncols, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="nu">0</span>, <span class="cn">MPI_COMM_WORLD</span>)
+
+   <span class="k">if</span> (rank == <span class="nu">0</span>) <span class="k">then</span>
+      <span class="k">allocate</span>(s_reqs(nrows))
+      <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+         dst = <span class="nu">1</span> + <span class="in">mod</span>(irow - <span class="nu">1</span>, nprocs - <span class="nu">1</span>)
+         <span class="k">call</span> <span class="fn">mpi_isend</span>(rowbuf(:,irow), ncols, <span class="cn">MPI_DOUBLE_PRECISION</span>, dst, &amp;
+                        irow, <span class="cn">MPI_COMM_WORLD</span>, s_reqs(irow))
+      <span class="k">end</span> <span class="k">do</span>
+      <span class="k">do</span> i = <span class="nu">1</span>, nrows
+         <span class="k">call</span> <span class="fn">mpi_recv</span>(l_mvp, <span class="nu">1</span>, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="cn">MPI_ANY_SOURCE</span>, &amp;
+                       <span class="cn">MPI_ANY_TAG</span>, <span class="cn">MPI_COMM_WORLD</span>, mstatus)
+         mvp(mstatus%MPI_TAG) = l_mvp
+      <span class="k">end</span> <span class="k">do</span>
+      <span class="k">call</span> <span class="fn">mpi_waitall</span>(nrows, s_reqs, <span class="cn">MPI_STATUSES_IGNORE</span>)
+      <span class="k">do</span> dst = <span class="nu">1</span>, nworkers
+         <span class="k">call</span> <span class="fn">mpi_send</span>(row, <span class="nu">0</span>, <span class="cn">MPI_DOUBLE_PRECISION</span>, dst, TAG_STOP, <span class="cn">MPI_COMM_WORLD</span>)
+      <span class="k">end</span> <span class="k">do</span>
+      <span class="k">print</span> *, <span class="st">&quot;Result:&quot;</span>, mvp
+   <span class="k">else</span> <span class="k">if</span> (rank &lt;= nworkers) <span class="k">then</span>
+      <span class="k">do</span>
+         <span class="k">call</span> <span class="fn">mpi_recv</span>(row, ncols, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="nu">0</span>, <span class="cn">MPI_ANY_TAG</span>, &amp;
+                       <span class="cn">MPI_COMM_WORLD</span>, mstatus)
+         <span class="k">if</span> (mstatus%MPI_TAG == TAG_STOP) <span class="k">exit</span>
+         l_mvp = <span class="nu">0.0d0</span>
+         <span class="k">do</span> icol = <span class="nu">1</span>, ncols
+            l_mvp = l_mvp + vec(icol) * row(icol)
+         <span class="k">end</span> <span class="k">do</span>
+         <span class="k">call</span> <span class="fn">mpi_send</span>(l_mvp, <span class="nu">1</span>, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="nu">0</span>, mstatus%MPI_TAG, &amp;
+                       <span class="cn">MPI_COMM_WORLD</span>)
+      <span class="k">end</span> <span class="k">do</span>
+   <span class="k">end</span> <span class="k">if</span>
+
+   <span class="k">call</span> <span class="fn">mpi_finalize</span>()
+<span class="k">end</span> <span class="k">program</span> main</code></pre><p>For a real matrix, <code>mpi_scatterv</code> or a one-sided design would scale better than rank 0 handing out single rows.</p></div>
+
+<h2>2. Sizes from the command line</h2>
+<div class="turn you"><div class="who">You</div><p>read nrows and ncols from command line</p></div>
+<div class="turn cl"><div class="who">Claude</div><p>Rank 0 reads the arguments and broadcasts the sizes, so it doesn't matter whether your launcher forwards the command line to every rank. Usage is <code>mpirun -np 4 ./mvp 6 4</code>, where the first argument is <code>nrows</code> and the second is <code>ncols</code>. With no arguments it defaults to 2 × 2.</p><pre><code><span class="k">program</span> main
+   <span class="k">use</span> <span class="ty">mpi_f08</span>
+   <span class="k">implicit</span> <span class="k">none</span>
+   <span class="ty">integer</span>, <span class="k">parameter</span> :: TAG_STOP = <span class="nu">0</span>
+   <span class="ty">integer</span> :: nrows, ncols, dims(<span class="nu">2</span>)
+   <span class="ty">integer</span> :: irow, icol, i, rank, nprocs, dst, nworkers
+   <span class="ty">real</span>(<span class="nu">8</span>), <span class="k">allocatable</span> :: rowbuf(:,:), row(:), vec(:), mvp(:)
+   <span class="ty">real</span>(<span class="nu">8</span>) :: l_mvp
+   <span class="ty">type</span>(<span class="ty">mpi_request</span>), <span class="k">allocatable</span> :: s_reqs(:)
+   <span class="ty">type</span>(<span class="ty">mpi_status</span>) :: mstatus
+
+   <span class="k">call</span> <span class="fn">mpi_init</span>()
+   <span class="k">call</span> <span class="fn">mpi_comm_size</span>(<span class="cn">MPI_COMM_WORLD</span>, nprocs)
+   <span class="k">call</span> <span class="fn">mpi_comm_rank</span>(<span class="cn">MPI_COMM_WORLD</span>, rank)
+   <span class="k">if</span> (nprocs &lt; <span class="nu">2</span>) <span class="k">then</span>
+      <span class="k">if</span> (rank == <span class="nu">0</span>) <span class="k">print</span> *, <span class="st">&quot;Need at least 2 MPI ranks.&quot;</span>
+      <span class="k">call</span> <span class="fn">mpi_finalize</span>()
+      <span class="k">stop</span> <span class="nu">1</span>
+   <span class="k">end</span> <span class="k">if</span>
+
+   <span class="cm">! Rank 0 parses the command line; the sizes are then broadcast.</span>
+   <span class="k">if</span> (rank == <span class="nu">0</span>) <span class="k">call</span> parse_args(dims)
+   <span class="k">call</span> <span class="fn">mpi_bcast</span>(dims, <span class="nu">2</span>, <span class="cn">MPI_INTEGER</span>, <span class="nu">0</span>, <span class="cn">MPI_COMM_WORLD</span>)
+   <span class="k">if</span> (dims(<span class="nu">1</span>) &lt;= <span class="nu">0</span> <span class="k">.or.</span> dims(<span class="nu">2</span>) &lt;= <span class="nu">0</span>) <span class="k">then</span>
+      <span class="k">call</span> <span class="fn">mpi_finalize</span>()
+      <span class="k">stop</span> <span class="nu">1</span>
+   <span class="k">end</span> <span class="k">if</span>
+   nrows = dims(<span class="nu">1</span>)
+   ncols = dims(<span class="nu">2</span>)
+   nworkers = <span class="in">min</span>(nrows, nprocs - <span class="nu">1</span>)
+
+   <span class="k">allocate</span>(vec(ncols), row(ncols), mvp(nrows), rowbuf(ncols, nrows))
+
+   <span class="k">if</span> (rank == <span class="nu">0</span>) <span class="k">then</span>
+      <span class="cm">! Row irow of the matrix is stored in rowbuf(:, irow).</span>
+      rowbuf = <span class="nu">0.0d0</span>
+      <span class="k">if</span> (nrows == ncols) <span class="k">then</span>
+         <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+            rowbuf(irow, irow) = <span class="nu">1.0d0</span>          <span class="cm">! identity matrix</span>
+         <span class="k">end</span> <span class="k">do</span>
+      <span class="k">else</span>
+         <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+            <span class="k">do</span> icol = <span class="nu">1</span>, ncols
+               rowbuf(icol, irow) = <span class="ty">real</span>(irow * icol, <span class="in">kind</span>=<span class="nu">8</span>)
+            <span class="k">end</span> <span class="k">do</span>
+         <span class="k">end</span> <span class="k">do</span>
+      <span class="k">end</span> <span class="k">if</span>
+      vec = <span class="nu">1.0d0</span>
+   <span class="k">end</span> <span class="k">if</span>
+   <span class="k">call</span> <span class="fn">mpi_bcast</span>(vec, ncols, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="nu">0</span>, <span class="cn">MPI_COMM_WORLD</span>)
+
+   <span class="k">if</span> (rank == <span class="nu">0</span>) <span class="k">then</span>
+      <span class="k">allocate</span>(s_reqs(nrows))
+      <span class="cm">! Hand out all rows round-robin to ranks 1..nprocs-1.</span>
+      <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+         dst = <span class="nu">1</span> + <span class="in">mod</span>(irow - <span class="nu">1</span>, nprocs - <span class="nu">1</span>)
+         <span class="k">call</span> <span class="fn">mpi_isend</span>(rowbuf(:, irow), ncols, <span class="cn">MPI_DOUBLE_PRECISION</span>, dst, &amp;
+                        irow, <span class="cn">MPI_COMM_WORLD</span>, s_reqs(irow))
+      <span class="k">end</span> <span class="k">do</span>
+      <span class="cm">! Collect results in any order; the tag is the row index.</span>
+      <span class="k">do</span> i = <span class="nu">1</span>, nrows
+         <span class="k">call</span> <span class="fn">mpi_recv</span>(l_mvp, <span class="nu">1</span>, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="cn">MPI_ANY_SOURCE</span>, &amp;
+                       <span class="cn">MPI_ANY_TAG</span>, <span class="cn">MPI_COMM_WORLD</span>, mstatus)
+         mvp(mstatus%MPI_TAG) = l_mvp
+      <span class="k">end</span> <span class="k">do</span>
+      <span class="k">call</span> <span class="fn">mpi_waitall</span>(nrows, s_reqs, <span class="cn">MPI_STATUSES_IGNORE</span>)
+      <span class="cm">! Tell the active workers to stop.</span>
+      <span class="k">do</span> dst = <span class="nu">1</span>, nworkers
+         <span class="k">call</span> <span class="fn">mpi_send</span>(row, <span class="nu">0</span>, <span class="cn">MPI_DOUBLE_PRECISION</span>, dst, TAG_STOP, &amp;
+                       <span class="cn">MPI_COMM_WORLD</span>)
+      <span class="k">end</span> <span class="k">do</span>
+      <span class="k">print</span> <span class="st">&#x27;(a,*(1x,g0))&#x27;</span>, <span class="st">&quot;Result:&quot;</span>, mvp
+   <span class="k">else</span> <span class="k">if</span> (rank &lt;= nworkers) <span class="k">then</span>
+      <span class="k">do</span>
+         <span class="k">call</span> <span class="fn">mpi_recv</span>(row, ncols, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="nu">0</span>, <span class="cn">MPI_ANY_TAG</span>, &amp;
+                       <span class="cn">MPI_COMM_WORLD</span>, mstatus)
+         <span class="k">if</span> (mstatus%MPI_TAG == TAG_STOP) <span class="k">exit</span>
+         l_mvp = <span class="nu">0.0d0</span>
+         <span class="k">do</span> icol = <span class="nu">1</span>, ncols
+            l_mvp = l_mvp + vec(icol) * row(icol)
+         <span class="k">end</span> <span class="k">do</span>
+         <span class="k">call</span> <span class="fn">mpi_send</span>(l_mvp, <span class="nu">1</span>, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="nu">0</span>, mstatus%MPI_TAG, &amp;
+                       <span class="cn">MPI_COMM_WORLD</span>)
+      <span class="k">end</span> <span class="k">do</span>
+   <span class="k">end</span> <span class="k">if</span>
+
+   <span class="k">call</span> <span class="fn">mpi_finalize</span>()
+
+<span class="k">contains</span>
+
+   <span class="k">subroutine</span> parse_args(d)
+      <span class="ty">integer</span>, <span class="k">intent</span>(<span class="k">out</span>) :: d(<span class="nu">2</span>)
+      <span class="ty">character</span>(len=<span class="nu">32</span>) :: arg
+      <span class="ty">integer</span> :: k, ios, st
+      d = [<span class="nu">2</span>, <span class="nu">2</span>]                                  <span class="cm">! defaults</span>
+      <span class="k">if</span> (<span class="in">command_argument_count</span>() == <span class="nu">0</span>) <span class="k">return</span>
+      <span class="k">if</span> (<span class="in">command_argument_count</span>() /= <span class="nu">2</span>) <span class="k">then</span>
+         <span class="k">print</span> *, <span class="st">&quot;Usage: mpirun -np P ./mvp nrows ncols&quot;</span>
+         d = <span class="nu">0</span>
+         <span class="k">return</span>
+      <span class="k">end</span> <span class="k">if</span>
+      <span class="k">do</span> k = <span class="nu">1</span>, <span class="nu">2</span>
+         <span class="k">call</span> <span class="in">get_command_argument</span>(k, arg, status=st)
+         <span class="k">read</span>(arg, *, iostat=ios) d(k)
+         <span class="k">if</span> (st /= <span class="nu">0</span> <span class="k">.or.</span> ios /= <span class="nu">0</span> <span class="k">.or.</span> d(k) &lt;= <span class="nu">0</span>) <span class="k">then</span>
+            <span class="k">print</span> *, <span class="st">&quot;Invalid argument: &quot;</span>, <span class="in">trim</span>(arg), &amp;
+                     <span class="st">&quot; (expected a positive integer)&quot;</span>
+            d = <span class="nu">0</span>
+            <span class="k">return</span>
+         <span class="k">end</span> <span class="k">if</span>
+      <span class="k">end</span> <span class="k">do</span>
+   <span class="k">end</span> <span class="k">subroutine</span> parse_args
+
+<span class="k">end</span> <span class="k">program</span> main</code></pre><ul>
+<li><b>Matrix values:</b> for a square matrix it is the identity, so the result equals the vector (all ones). For non-square sizes <code>A(i,j) = i·j</code>, so with <code>vec = 1</code> the result for row <code>i</code> is <code>i · ncols(ncols+1)/2</code>. For example, <code>6 4</code> should give <code>10 20 30 40 50 60</code>.</li>
+<li><b>Idle ranks:</b> with more ranks than <code>nrows + 1</code>, the extra ranks do nothing and just reach <code>mpi_finalize</code>.</li>
+<li><b>Bad arguments:</b> every rank exits cleanly through the broadcast, with no hang.</li>
+<li><b>Compile:</b> <code>mpifort -o mvp mvp.f90</code>.</li></ul></div>
+
+<h2>3. Removing the blocking receives</h2>
+<div class="turn you"><div class="who">You</div><p>we have blocking requests for recv of l_mvp on each rank</p></div>
+<div class="turn cl"><div class="who">Claude</div><p>I read that as: the blocking <code>mpi_recv</code> of <code>l_mvp</code> on rank 0, and the blocking receives of rows on the workers, serialize communication and computation. They aren't a correctness problem, since the previous version cannot deadlock, but they leave no overlap. This version makes everything nonblocking.</p>
+<ul><li><b>Rank 0</b> posts one <code>mpi_irecv</code> per row up front. The tag is the row index and the buffer is <code>mvp(irow)</code> itself, so <code>l_mvp</code>, <code>MPI_ANY_TAG</code> and the tag lookup are no longer needed. It then posts all the row sends and waits on everything with <code>mpi_waitall</code>.</li>
+<li><b>Workers</b> double-buffer. The <code>mpi_irecv</code> for the next row is posted before computing the current one. The result goes out with <code>mpi_isend</code>, and the previous send is waited on only before its buffer is reused.</li></ul><pre><code><span class="k">program</span> main
+   <span class="k">use</span> <span class="ty">mpi_f08</span>
+   <span class="k">implicit</span> <span class="k">none</span>
+   <span class="ty">integer</span>, <span class="k">parameter</span> :: TAG_STOP = <span class="nu">0</span>
+   <span class="ty">integer</span> :: nrows, ncols, dims(<span class="nu">2</span>)
+   <span class="ty">integer</span> :: irow, icol, rank, nprocs, dst, nworkers
+   <span class="ty">integer</span> :: cur, nxt, slot, cnt, tag
+   <span class="ty">real</span>(<span class="nu">8</span>), <span class="k">allocatable</span>, <span class="k">asynchronous</span> :: rowbuf(:,:), rbuf(:,:), mvp(:)
+   <span class="ty">real</span>(<span class="nu">8</span>), <span class="k">allocatable</span> :: vec(:)
+   <span class="ty">real</span>(<span class="nu">8</span>), <span class="k">asynchronous</span> :: res(<span class="nu">2</span>)
+   <span class="ty">type</span>(<span class="ty">mpi_request</span>), <span class="k">allocatable</span> :: s_reqs(:), r_reqs(:)
+   <span class="ty">type</span>(<span class="ty">mpi_request</span>) :: r_req, ws_req(<span class="nu">2</span>)
+   <span class="ty">type</span>(<span class="ty">mpi_status</span>) :: mstatus
+
+   <span class="k">call</span> <span class="fn">mpi_init</span>()
+   <span class="k">call</span> <span class="fn">mpi_comm_size</span>(<span class="cn">MPI_COMM_WORLD</span>, nprocs)
+   <span class="k">call</span> <span class="fn">mpi_comm_rank</span>(<span class="cn">MPI_COMM_WORLD</span>, rank)
+   <span class="k">if</span> (nprocs &lt; <span class="nu">2</span>) <span class="k">then</span>
+      <span class="k">if</span> (rank == <span class="nu">0</span>) <span class="k">print</span> *, <span class="st">&quot;Need at least 2 MPI ranks.&quot;</span>
+      <span class="k">call</span> <span class="fn">mpi_finalize</span>()
+      <span class="k">stop</span> <span class="nu">1</span>
+   <span class="k">end</span> <span class="k">if</span>
+
+   <span class="k">if</span> (rank == <span class="nu">0</span>) <span class="k">call</span> parse_args(dims)
+   <span class="k">call</span> <span class="fn">mpi_bcast</span>(dims, <span class="nu">2</span>, <span class="cn">MPI_INTEGER</span>, <span class="nu">0</span>, <span class="cn">MPI_COMM_WORLD</span>)
+   <span class="k">if</span> (dims(<span class="nu">1</span>) &lt;= <span class="nu">0</span> <span class="k">.or.</span> dims(<span class="nu">2</span>) &lt;= <span class="nu">0</span>) <span class="k">then</span>
+      <span class="k">call</span> <span class="fn">mpi_finalize</span>()
+      <span class="k">stop</span> <span class="nu">1</span>
+   <span class="k">end</span> <span class="k">if</span>
+   nrows = dims(<span class="nu">1</span>)
+   ncols = dims(<span class="nu">2</span>)
+   nworkers = <span class="in">min</span>(nrows, nprocs - <span class="nu">1</span>)
+
+   <span class="k">allocate</span>(vec(ncols))
+   <span class="k">if</span> (rank == <span class="nu">0</span>) <span class="k">then</span>
+      <span class="k">allocate</span>(rowbuf(ncols, nrows), mvp(nrows))
+      rowbuf = <span class="nu">0.0d0</span>
+      <span class="k">if</span> (nrows == ncols) <span class="k">then</span>
+         <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+            rowbuf(irow, irow) = <span class="nu">1.0d0</span>
+         <span class="k">end</span> <span class="k">do</span>
+      <span class="k">else</span>
+         <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+            <span class="k">do</span> icol = <span class="nu">1</span>, ncols
+               rowbuf(icol, irow) = <span class="ty">real</span>(irow * icol, <span class="in">kind</span>=<span class="nu">8</span>)
+            <span class="k">end</span> <span class="k">do</span>
+         <span class="k">end</span> <span class="k">do</span>
+      <span class="k">end</span> <span class="k">if</span>
+      vec = <span class="nu">1.0d0</span>
+   <span class="k">end</span> <span class="k">if</span>
+   <span class="k">call</span> <span class="fn">mpi_bcast</span>(vec, ncols, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="nu">0</span>, <span class="cn">MPI_COMM_WORLD</span>)
+
+   <span class="k">if</span> (rank == <span class="nu">0</span>) <span class="k">then</span>
+      <span class="k">allocate</span>(s_reqs(nrows), r_reqs(nrows))
+      <span class="cm">! Post all result receives first: tag = row index, buffer = mvp(irow).</span>
+      <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+         <span class="k">call</span> <span class="fn">mpi_irecv</span>(mvp(irow), <span class="nu">1</span>, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="cn">MPI_ANY_SOURCE</span>, &amp;
+                        irow, <span class="cn">MPI_COMM_WORLD</span>, r_reqs(irow))
+      <span class="k">end</span> <span class="k">do</span>
+      <span class="cm">! Hand out all rows round-robin to ranks 1..nprocs-1.</span>
+      <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+         dst = <span class="nu">1</span> + <span class="in">mod</span>(irow - <span class="nu">1</span>, nprocs - <span class="nu">1</span>)
+         <span class="k">call</span> <span class="fn">mpi_isend</span>(rowbuf(:, irow), ncols, <span class="cn">MPI_DOUBLE_PRECISION</span>, dst, &amp;
+                        irow, <span class="cn">MPI_COMM_WORLD</span>, s_reqs(irow))
+      <span class="k">end</span> <span class="k">do</span>
+      <span class="k">call</span> <span class="fn">mpi_waitall</span>(nrows, r_reqs, <span class="cn">MPI_STATUSES_IGNORE</span>)
+      <span class="k">call</span> <span class="fn">mpi_waitall</span>(nrows, s_reqs, <span class="cn">MPI_STATUSES_IGNORE</span>)
+      <span class="cm">! Stop message (tag 0, zero elements) to each active worker.</span>
+      <span class="k">do</span> dst = <span class="nu">1</span>, nworkers
+         <span class="k">call</span> <span class="fn">mpi_send</span>(vec, <span class="nu">0</span>, <span class="cn">MPI_DOUBLE_PRECISION</span>, dst, TAG_STOP, &amp;
+                       <span class="cn">MPI_COMM_WORLD</span>)
+      <span class="k">end</span> <span class="k">do</span>
+      <span class="k">print</span> <span class="st">&#x27;(a,*(1x,g0))&#x27;</span>, <span class="st">&quot;Result:&quot;</span>, mvp
+   <span class="k">else</span> <span class="k">if</span> (rank &lt;= nworkers) <span class="k">then</span>
+      <span class="k">allocate</span>(rbuf(ncols, <span class="nu">2</span>))
+      ws_req = <span class="cn">MPI_REQUEST_NULL</span>
+      cur = <span class="nu">1</span>
+      cnt = <span class="nu">0</span>
+      <span class="k">call</span> <span class="fn">mpi_irecv</span>(rbuf(:, cur), ncols, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="nu">0</span>, &amp;
+                     <span class="cn">MPI_ANY_TAG</span>, <span class="cn">MPI_COMM_WORLD</span>, r_req)
+      <span class="k">do</span>
+         <span class="k">call</span> <span class="fn">mpi_wait</span>(r_req, mstatus)
+         <span class="k">if</span> (mstatus%MPI_TAG == TAG_STOP) <span class="k">exit</span>
+         tag = mstatus%MPI_TAG
+         <span class="cm">! Prefetch the next row (or the stop message) while computing.</span>
+         nxt = <span class="nu">3</span> - cur
+         <span class="k">call</span> <span class="fn">mpi_irecv</span>(rbuf(:, nxt), ncols, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="nu">0</span>, &amp;
+                        <span class="cn">MPI_ANY_TAG</span>, <span class="cn">MPI_COMM_WORLD</span>, r_req)
+         <span class="cm">! Reuse a result slot only after its previous send has completed.</span>
+         slot = <span class="in">mod</span>(cnt, <span class="nu">2</span>) + <span class="nu">1</span>
+         <span class="k">call</span> <span class="fn">mpi_wait</span>(ws_req(slot), <span class="cn">MPI_STATUS_IGNORE</span>)
+         res(slot) = <span class="nu">0.0d0</span>
+         <span class="k">do</span> icol = <span class="nu">1</span>, ncols
+            res(slot) = res(slot) + vec(icol) * rbuf(icol, cur)
+         <span class="k">end</span> <span class="k">do</span>
+         <span class="k">call</span> <span class="fn">mpi_isend</span>(res(slot), <span class="nu">1</span>, <span class="cn">MPI_DOUBLE_PRECISION</span>, <span class="nu">0</span>, tag, &amp;
+                        <span class="cn">MPI_COMM_WORLD</span>, ws_req(slot))
+         cur = nxt
+         cnt = cnt + <span class="nu">1</span>
+      <span class="k">end</span> <span class="k">do</span>
+      <span class="k">call</span> <span class="fn">mpi_waitall</span>(<span class="nu">2</span>, ws_req, <span class="cn">MPI_STATUSES_IGNORE</span>)
+   <span class="k">end</span> <span class="k">if</span>
+
+   <span class="k">call</span> <span class="fn">mpi_finalize</span>()
+
+<span class="k">contains</span>
+
+   <span class="k">subroutine</span> parse_args(d)
+      <span class="ty">integer</span>, <span class="k">intent</span>(<span class="k">out</span>) :: d(<span class="nu">2</span>)
+      <span class="ty">character</span>(len=<span class="nu">32</span>) :: arg
+      <span class="ty">integer</span> :: k, ios, st
+      d = [<span class="nu">2</span>, <span class="nu">2</span>]                                  <span class="cm">! defaults</span>
+      <span class="k">if</span> (<span class="in">command_argument_count</span>() == <span class="nu">0</span>) <span class="k">return</span>
+      <span class="k">if</span> (<span class="in">command_argument_count</span>() /= <span class="nu">2</span>) <span class="k">then</span>
+         <span class="k">print</span> *, <span class="st">&quot;Usage: mpirun -np P ./mvp nrows ncols&quot;</span>
+         d = <span class="nu">0</span>
+         <span class="k">return</span>
+      <span class="k">end</span> <span class="k">if</span>
+      <span class="k">do</span> k = <span class="nu">1</span>, <span class="nu">2</span>
+         <span class="k">call</span> <span class="in">get_command_argument</span>(k, arg, status=st)
+         <span class="k">read</span>(arg, *, iostat=ios) d(k)
+         <span class="k">if</span> (st /= <span class="nu">0</span> <span class="k">.or.</span> ios /= <span class="nu">0</span> <span class="k">.or.</span> d(k) &lt;= <span class="nu">0</span>) <span class="k">then</span>
+            <span class="k">print</span> *, <span class="st">&quot;Invalid argument: &quot;</span>, <span class="in">trim</span>(arg), &amp;
+                     <span class="st">&quot; (expected a positive integer)&quot;</span>
+            d = <span class="nu">0</span>
+            <span class="k">return</span>
+         <span class="k">end</span> <span class="k">if</span>
+      <span class="k">end</span> <span class="k">do</span>
+   <span class="k">end</span> <span class="k">subroutine</span> parse_args
+
+<span class="k">end</span> <span class="k">program</span> main</code></pre><h3>Why it is safe</h3>
+<ul><li><b>Stop message ordering:</b> a worker's prefetch <code>irecv</code> receives either the next row or the stop message. MPI's non-overtaking rule guarantees rank 0's messages are matched in the order they were sent. Rows are sent before the stop, and the stop is sent only after all results are in.</li>
+<li><b>No hang after the last row:</b> the stop message always has a posted receive waiting for it.</li>
+<li><b>Tags don't collide:</b> result tags run from 1 to <code>nrows</code>, and only rank 0 receives them. Tag 0 is used only for the stop message, from rank 0 to the workers.</li>
+<li><b>Buffers stay valid:</b> a result slot is not overwritten until its previous <code>isend</code> has completed, and rank 0 does not touch <code>rowbuf</code> or <code>mvp</code> until the <code>waitall</code> calls return.</li>
+<li><b>Array sections:</b> <code>rowbuf(:, irow)</code> and <code>rbuf(:, cur)</code> are contiguous, so the compiler should not make temporary copies. The <code>asynchronous</code> attributes help to keep that safe.</li></ul></div>
+
+<h2>4. Why receives are posted before sends</h2>
+<div class="turn you"><div class="who">You</div><p>Is there a reason recvs are posted before send?</p></div>
+<div class="turn cl"><div class="who">Claude</div><p>Not for correctness. Nonblocking sends and receives can be posted in either order and the program would behave the same. Posting the receives first is a performance habit, for these reasons:</p>
+<ul><li><b>No unexpected messages:</b> if a result arrives before its receive is posted, the library has to park it in an unexpected-message queue and copy it into <code>mvp(irow)</code> later. With a receive already posted, it can usually deliver straight into <code>mvp(irow)</code>. For large messages using a rendezvous protocol, a posted receive also saves a handshake round trip.</li>
+<li><b>A receive is waiting for every result:</b> a worker can respond almost immediately after getting its row, so no result can beat its receive.</li>
+<li><b>Overlap:</b> rank 0 does the receive bookkeeping once, then spends its time handing out rows.</li></ul>
+<p>In this program the effect is small. Each result is one <code>real(8)</code> (8 bytes), which any MPI implementation sends eagerly, and eager messages don't need the handshake. So here it is mostly good practice rather than something you would measure.</p>
+<p>Posting everything up front has a cost of its own. Rank 0 holds <code>nrows</code> outstanding receives, all with <code>MPI_ANY_SOURCE</code>. For very large <code>nrows</code> that makes the posted-receive queue long. Two alternatives: keep a fixed window of receives (for example 64) and re-post one each time one completes (<code>mpi_waitany</code>), or use blocking <code>mpi_recv</code> with <code>MPI_ANY_SOURCE</code> when results are small and the row count modest.</p>
+<p>The workers' prefetch <code>mpi_irecv</code> is the same idea: the next row arrives while the current dot product runs.</p></div>
+
+<h2>5. Naming the source in the result receives</h2>
+<div class="turn you"><div class="who">You</div><p>Your suggestion: replace <code>MPI_ANY_SOURCE</code> in the result <code>mpi_irecv</code> with <code>dst = 1 + mod(irow - 1, nprocs - 1)</code>.</p></div>
+<div class="turn cl"><div class="who">Claude</div><p>Yes, that's correct. Rank 0 sends row <code>irow</code> to <code>dst = 1 + mod(irow - 1, nprocs - 1)</code>, so the result can only come from that rank, and the receive can name it. It is slightly better than <code>MPI_ANY_SOURCE</code>:</p>
+<ul><li><b>Cheaper matching.</b> Many implementations match a specific source and tag faster than a wildcard source.</li>
+<li><b>Less of the long-queue problem</b> when many receives are outstanding.</li>
+<li><b>Safer.</b> A stray message from another rank can't match by accident.</li></ul>
+<p>Two details: keep the tag, because a worker handles several rows when <code>nrows &gt; nprocs - 1</code> and the tag (the row index) is what tells its replies apart. And use <code>MPI_DOUBLE_PRECISION</code>, not <code>MPI_DOUBLE</code>, in Fortran.</p>
+<p>Computing the destination in two places invites mismatches, so put it in one function:</p><pre><code>   <span class="cm">! in the specification part of the main program:</span>
+   <span class="cm">!   integer :: owner</span>
+
+   <span class="cm">! Post result receives from the specific rank that owns each row.</span>
+   <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+      <span class="k">call</span> <span class="fn">mpi_irecv</span>(mvp(irow), <span class="nu">1</span>, <span class="cn">MPI_DOUBLE_PRECISION</span>, owner(irow), &amp;
+                     irow, <span class="cn">MPI_COMM_WORLD</span>, r_reqs(irow))
+   <span class="k">end</span> <span class="k">do</span>
+   <span class="cm">! Hand out rows to the same owners.</span>
+   <span class="k">do</span> irow = <span class="nu">1</span>, nrows
+      <span class="k">call</span> <span class="fn">mpi_isend</span>(rowbuf(:, irow), ncols, <span class="cn">MPI_DOUBLE_PRECISION</span>, owner(irow), &amp;
+                     irow, <span class="cn">MPI_COMM_WORLD</span>, s_reqs(irow))
+   <span class="k">end</span> <span class="k">do</span>
+
+<span class="k">contains</span>
+
+   <span class="ty">integer</span> <span class="k">function</span> owner(irow)
+      <span class="ty">integer</span>, <span class="k">intent</span>(<span class="k">in</span>) :: irow
+      owner = <span class="nu">1</span> + <span class="in">mod</span>(irow - <span class="nu">1</span>, nprocs - <span class="nu">1</span>)
+   <span class="k">end</span> <span class="k">function</span> owner</code></pre><p>Everything else, including the stop-message loop over <code>dst = 1, nworkers</code>, stays as it was.</p></div>
+
+<h2>6. Tools for drawing the communication pattern</h2>
+<div class="turn you"><div class="who">You</div><p>Is there a software to make a flowchart of communication pattern in an MPI program?</p></div>
+<div class="turn cl"><div class="who">Claude</div>
+<p>Yes. Which one to pick depends on whether you want a diagram of the program's logic or a diagram of what actually happened in a run. Almost no tool does the first automatically from source. The tools I know all draw the second from a trace.</p>
+<h3>Trace-based tools (message arrows between ranks)</h3>
+<p>These intercept MPI calls through the profiling interface (PMPI), so they work with Fortran and <code>mpi_f08</code> without code changes.</p>
+<table><tr><th>Tool</th><th>What you get</th><th>Cost</th></tr>
+<tr><td>Score-P + Vampir</td><td>Timeline with message lines between ranks, plus a communication matrix and message statistics</td><td>Score-P is free. Vampir is commercial, with a trial</td></tr>
+<tr><td>TAU + Jumpshot</td><td>Timeline of states with message arrows. The Jumpshot viewer comes with MPICH's MPE logging</td><td>Free. MPE is fairly old, so check that your MPICH build includes it</td></tr>
+<tr><td>Extrae + Paraver (BSC)</td><td>Timeline with communication lines, communication matrices, and many derived views</td><td>Free</td></tr>
+<tr><td>Intel Trace Analyzer and Collector</td><td>Message timeline and communication matrix</td><td>Part of Intel's oneAPI tools in the past. Check its current status before relying on it</td></tr>
+<tr><td>IPM, mpiP</td><td>Communication statistics and a rank-to-rank matrix, not a flow-style picture</td><td>Free</td></tr></table>
+<p>For a small program like yours, Score-P is the quickest way to start:</p>
+<pre><code>scorep mpifort -o mvp mvp.f90
+SCOREP_ENABLE_TRACING=true mpirun -np 4 ./mvp 6 4</code></pre>
+<p>That writes an OTF2 trace you can open in Vampir. Vampir's "Communication Matrix" view and the message lines in its timeline show the pattern directly. Keep the run small, such as 4 ranks and 6 rows, or the timeline becomes unreadable.</p>
+<h3>Correctness tools that also draw graphs</h3>
+<ul><li>MUST is a runtime checker. It detects deadlocks and mismatched sends and receives, and it can write a wait-for graph of a deadlock, for example for the original hanging version of your program.</li>
+<li>The ISP and DAMPI research tools build happens-before graphs for MPI programs. They are academic tools, so expect less polish.</li></ul>
+<h3>Drawing the pattern by hand</h3>
+<p>If you only want a clean diagram of the design, as for documentation, write a sequence diagram yourself in Mermaid or PlantUML. It is easier to read than a trace, because a trace shows timing noise and every individual message. The diagram at the end of this document is the same idea.</p>
+<p>I can also write a Mermaid <code>sequenceDiagram</code> for the final version of the program, with rank 0 and two workers, or a small script that converts an OTF2 trace into Mermaid, if you want to generate the diagram from real runs.</p>
+</div>
+
+<h2>Design logic summary</h2>
+<table><tr><th>Version</th><th>What changed</th><th>Why</th></tr>
+<tr><td>Original</td><td>Row-by-row send, wait, receive; <code>ibcast</code> as stop flag</td><td>Serial, and workers can hang or never receive their row</td></tr>
+<tr><td>Corrected</td><td>All rows sent at once; explicit stop message (tag 0); at least 2 ranks; <code>MPI_DOUBLE_PRECISION</code></td><td>Removes deadlocks, makes workers parallel</td></tr>
+<tr><td>Command line</td><td>Rank 0 parses <code>nrows ncols</code>, broadcasts them</td><td>Works whether or not the launcher forwards arguments</td></tr>
+<tr><td>Nonblocking</td><td>Receives for all results posted first, written into <code>mvp(irow)</code>; workers double-buffer rows and results</td><td>Overlap communication with compute, no <code>l_mvp</code> copy</td></tr>
+<tr><td>Named source</td><td><code>owner(irow)</code> used for both send and receive</td><td>Cheaper matching, one place for the distribution rule</td></tr></table>
+<h3>Ideas that carry through the design</h3>
+<ul>
+<li><b>Termination by message, not collective.</b> A collective needs every rank to call it, and a pending nonblocking collective can't be raced against point-to-point receives safely. A zero-length message with a reserved tag is simple and, thanks to non-overtaking order, always arrives after the last row.</li>
+<li><b>The tag carries the row index.</b> Results can arrive in any order, and the tag places each one in <code>mvp</code> directly.</li>
+<li><b>Active workers are <code>1..min(nrows, nprocs-1)</code></b>, so no rank waits for work that cannot be sent to it. Rank 0 only distributes and collects.</li>
+<li><b>Post receives before sends, prefetch the next row,</b> and never reuse a buffer until its request has completed.</li>
+<li><b>One place decides ownership.</b> The same function drives both the send destination and the receive source.</li></ul>
+<figure><svg viewBox="0 0 680 476" role="img" aria-label="Final message protocol"><defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs><g class="c-gray"><rect x="70" y="14" width="160" height="34" rx="6"/><text class="t" x="150.0" y="31.0" text-anchor="middle" dominant-baseline="central">Rank 0</text></g><g class="c-gray"><rect x="450" y="14" width="160" height="34" rx="6"/><text class="t" x="530.0" y="31.0" text-anchor="middle" dominant-baseline="central">Worker k</text></g><line class="leader" x1="150" y1="50" x2="150" y2="440"/><line class="leader" x1="530" y1="50" x2="530" y2="440"/><g class="c-teal"><rect x="20" y="64" width="260" height="32" rx="6"/><text class="t" x="150.0" y="80.0" text-anchor="middle" dominant-baseline="central">irecv × nrows (src=owner, tag=row)</text></g><g class="c-teal"><rect x="20" y="114" width="260" height="32" rx="6"/><text class="t" x="150.0" y="130.0" text-anchor="middle" dominant-baseline="central">isend row i → owner(i)</text></g><g class="c-purple"><rect x="400" y="150" width="260" height="32" rx="6"/><text class="t" x="530.0" y="166.0" text-anchor="middle" dominant-baseline="central">wait row, prefetch next irecv</text></g><g class="c-purple"><rect x="400" y="200" width="260" height="32" rx="6"/><text class="t" x="530.0" y="216.0" text-anchor="middle" dominant-baseline="central">dot product row · vec</text></g><g class="c-purple"><rect x="400" y="250" width="260" height="32" rx="6"/><text class="t" x="530.0" y="266.0" text-anchor="middle" dominant-baseline="central">isend result (tag = row i)</text></g><g class="c-teal"><rect x="20" y="300" width="260" height="32" rx="6"/><text class="t" x="150.0" y="316.0" text-anchor="middle" dominant-baseline="central">waitall (all results arrived)</text></g><g class="c-teal"><rect x="20" y="350" width="260" height="32" rx="6"/><text class="t" x="150.0" y="366.0" text-anchor="middle" dominant-baseline="central">send stop (tag 0, no data)</text></g><g class="c-purple"><rect x="400" y="400" width="260" height="32" rx="6"/><text class="t" x="530.0" y="416.0" text-anchor="middle" dominant-baseline="central">exit loop, waitall sends</text></g><line class="arr" x1="282" y1="130" x2="398" y2="166" marker-end="url(#arrow)"/><line class="arr" x1="398" y1="266" x2="282" y2="314" marker-end="url(#arrow)"/><line class="arr" x1="282" y1="366" x2="398" y2="414" marker-end="url(#arrow)"/><text class="ts" x="340" y="458" text-anchor="middle">Arrows: messages. Receives are posted before the sends that match them.</text></svg></figure>
+<p class="sub">Not yet done: compiling the final version and running it, for example <code>mpirun -np 4 ./mvp 6 4</code> (expected <code>10 20 30 40 50 60</code>) and a run with more ranks than rows.</p></body></html>
