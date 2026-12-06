@@ -1,0 +1,227 @@
+There are several opportunities to improve it from both an HPC and software
+engineering perspective.
+===============================================================================
+1. Eliminate the MASTER bottleneck (largest performance issue)
+===============================================================================
+Currently the design pattern is MASTER-WORKER:
+1. WORKER sends a request
+   WORKER -> TAG_REQ -> MASTER
+2. MASTER generates random numbers and send them to MASTER
+   MASTER -> TAG_DSP -> WORKER
+3. WORKER uses the samples.
+
+Every batch requires two messages and all random numbers are serialized through
+rank 0. This will scale poorly because:
+1. MASTER does no useful Monte Carlo work.
+2. Random number generation becomes single-threaded.
+3. Network traffic scales with WORKER count.
+4. Workers spend time waiting for dispatches.
+
+Better is to let every WORKER generate its own random numbers. For example:
+call random_seed(put=my_seed)
+call random_number(rsamples)
+
+with a rank-dependent seed. Then the algorithm becomes:
+WORKER:
+   generate batch
+   count hits
+   MPI_Allreduce(...)
+
+No MASTER-server pattern is required, we can remove the MASTER-server RNG
+design completely. It will have the following benefits:
+1. O(P) less communication.
+2. Perfectly parallel RNG generation.
+3. MASTER rank becomes unnecessary.
+4. Much better strong scaling.
+
+In fact, most production Monte Carlo codes do exactly this.
+===============================================================================
+2. Replace Allreduce with periodic reductions
+===============================================================================
+We are doing this on every batch:
+MPI_Allreduce(...)
+MPI_Allreduce(...)
+
+For example, QUANTUM = 8192, means global synchronization every 8192 samples.
+Synchronization costs can dominate at scale. Instead, we can accumulate locally:
+
+LOCAL_BATCHES = 100
+do ibatch = 1, LOCAL_BATCHES
+   ...
+end do
+
+Then reduce only periodically:
+call MPI_Allreduce(...)
+
+Benefit:
+1. Many fewer collective operations.
+2. Better network utilization.
+3. Improved scaling beyond a few nodes.
+
+===============================================================================
+3. Overlap communication and computation
+===============================================================================
+Currently we have the following flow:
+1. MPI_Send(req),
+2. MPI_Recv(data),
+3. compute,
+which is completely synchronous. We can use nonblocking communication:
+1. MPI_Isend(...),
+2. MPI_Irecv(...),
+while computing the previous batch. We can establish a pipeline:
+1. batch N compute,
+2. batch N+1 transfer,
+which hides latency.
+
+===============================================================================
+4. Remove the giant sample buffer transform
+===============================================================================
+Currently we are doing
+rsamples = 2.0_r8 * rsamples - 1.0_r8,
+which touches the whole array again.
+
+Instead:
+x = 2.0_r8*rsamples(2*k-1) - 1.0_r8
+y = 2.0_r8*rsamples(2*k  ) - 1.0_r8
+
+In this way we save:
+1. one entire array pass
+2. additional memory traffic
+
+Memory bandwidth often matters more than floating-point throughput.
+===============================================================================
+5. Vectorize hit counting
+===============================================================================
+Currently we are doing:
+
+do k = 1, QUANTUM
+   ...
+end do
+
+Modern compilers may struggle because of the loop-carried dependency:
+nhits_l = nhits_l + ...
+
+Better:
+integer(i8) :: hits_batch
+hits_batch = count(rsamples(1::2)**2 + rsamples(2::2)**2 < 1.0_r8 )
+
+or
+
+do concurrent(k=1:BATCH_SIZE)
+
+where appropriate.
+
+Allows better SIMD vectorization.
+===============================================================================
+6. Replace communicator creation
+===============================================================================
+Current we are using this flow:
+1. MPI_Group_excl
+2. MPI_Comm_create
+
+Modern MPI prefers:
+MPI_Comm_split
+
+Example:
+
+if (rank == GLOBAL_MASTER) then
+   color = MPI_UNDEFINED
+else
+   color = 1
+end if
+
+call MPI_Comm_split(MPI_COMM_WORLD, color, rank, work_comm, ierr)
+
+It is much simpler and generally faster.
+===============================================================================
+7. Improve termination detection
+===============================================================================
+Currently, we have
+
+if (error <= ERRCTRL)
+
+The theoretical Monte Carlo error behaves like, O(1/sqrt(N)). Checking every
+iteration is expensive. Estimate the required sample count:
+
+N≈Cε2N \approx \frac{C}{\varepsilon^2}
+
+For example: ERRCTRL = 1e-8, would need roughly: ~1e16 samples, which is vastly
+larger than the limit: 1e12, meaning the convergence criterion is essentially
+unreachable. A more realistic tolerance would be: 1e-5, or, 1e-6, for classical
+Monte Carlo.
+
+===============================================================================
+8. Use persistent requests
+===============================================================================
+If you keep the request/dispatch design:
+1. MPI_Send
+2. MPI_Recv
+inside the loop repeatedly creates communication state.
+MPI-4 persistent communication:
+
+1. MPI_Send_init
+2. MPI_Recv_init
+MPI_Start
+MPI_Wait
+reduces overhead. It is mostly useful at large iteration counts.
+===============================================================================
+9. Replace MPI_INTEGER8
+===============================================================================
+Many MPI implementations support it, but it's not the most portable choice.
+
+Instead:
+integer(i8)
+with
+MPI_INT64_T
+
+from MPI-3+:
+call MPI_Allreduce(..., MPI_INT64_T, ...)
+
+This is guaranteed to match a 64-bit integer. MPI_INT64_T is a C datatype. In
+Fortran with integer(kind=i8), use MPI_INTEGER8; it is the standard‑conforming,
+portable choice.
+===============================================================================
+10. MASTER should participate in computation
+===============================================================================
+If we insist on keeping a MASTER rank, it's wasteful that rank 0 only serves
+requests. Either, make all ranks workers and use one reduction communicator, or
+dedicate rank 0 to control but allow it to compute batches too. Otherwise we
+lose: 1 / nprocs, of total compute capacity.
+===============================================================================
+11. Batch-size tuning
+===============================================================================
+Currently, QUANTUM = 8192, which is hardcoded. It is a good practice:
+QUANTUM = 2**k chosen experimentally or via command-line argument.
+
+On modern CPUs, values around: 32k – 1M samples, often outperform 8192 because
+they amortize communication costs.
+===============================================================================
+12. Numerical simplification
+===============================================================================
+Currently, we have
+pi = 4.0_r8 * real(nhits_g,r8) / real(nsamples_g,r8)
+Fine, but repeated every iteration. Only WORKER-root actually needs pi and
+error. We can compute:
+
+if (w_rank == WORKER_ROOT) then
+   ...
+end if
+then broadcast the stop decision:
+MPI_Bcast(stop_flag,...)
+reducing redundant floating-point work and improving intent.
+
+===============================================================================
+Summary: Ideally, one could make these architectural changes:
+===============================================================================
+1. Remove the MASTER-server RNG design completely.
+2. Every rank generates its own random stream.
+3. Use MPI_Comm_split instead of groups.
+4. Perform local accumulation for many batches.
+5. Reduce only every few million samples.
+6. Use do concurrent or array-based hit counting.
+7. Use a high-quality parallel RNG (SPRNG, Random123, PCG, Philox) rather than
+Fortran's random_number.
+8, Let all ranks participate in computation.
+
+That would likely give an order-of-magnitude speedup at moderate process counts
+and much better scalability on larger MPI jobs.
