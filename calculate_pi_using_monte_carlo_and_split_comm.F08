@@ -307,6 +307,12 @@
          end if
       end if
 
+      ! Mark the worker communicator for deallocation.
+      if (comm_work .ne. MPI_COMM_NULL) then
+         call MPI_Comm_free(comm_work, ierr)
+         call check_mpi_error(ierr, "MPI_Comm_free")
+      end if
+
       deallocate(rnd_nums)
       call MPI_Finalize(ierr)
 
