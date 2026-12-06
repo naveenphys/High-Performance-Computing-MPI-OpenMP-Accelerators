@@ -40,6 +40,8 @@
       real(kind=r8),    parameter :: MATH_PI      = 4.0_r8 * atan(1.0_r8)
 
       !---- Tunable parameters ------------------------------------------------
+      ! Check https://en.wikipedia.org/wiki/Monte_Carlo_integration
+      ! The error in Monte-Carlo integration scales as as 1/sqrt(N).
       real(kind=r8),    parameter :: ERRCTRL      = 1.0e-8_r8
       integer(kind=i8), parameter :: SAMPLE_LIMIT = 1000000000000_i8 !1e12
 
